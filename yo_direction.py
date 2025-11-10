@@ -114,6 +114,75 @@ class VehicleTracker:
     def is_valid(self):
         return self.detection_count >= CONFIG['min_detections']
 
+class ExcelReporter:
+    """Excel hisobot klassi"""
+    
+    def __init__(self, excel_file):
+        self.excel_file = excel_file
+        self.backup_folder = CONFIG['backup_folder']
+        self.last_report_time = {1: None, 3: None, 24: None}
+        self.hourly_data = []
+        self.lock = threading.Lock()
+        
+        os.makedirs(self.backup_folder, exist_ok=True)
+        self.initialize_excel()
+    
+    def initialize_excel(self):
+        """Excel faylni yaratish"""
+        try:
+            if not os.path.exists(self.excel_file):
+                wb = Workbook()
+                
+                # Asosiy hisobot
+                ws = wb.active
+                ws.title = "Traffic_Statistics"
+                ws['A1'] = "Vaqt"
+                ws['B1'] = "Chapga"
+                ws['C1'] = "To'g'ri"
+                ws['D1'] = "O'nga"
+                ws['E1'] = "Jami"
+                ws['F1'] = "Avtomobil"
+                ws['G1'] = "Mototsikl"
+                ws['H1'] = "Avtobus"
+                ws['I1'] = "Yuk Mashina"
+                
+                wb.save(self.excel_file)
+                logger.info("✅ Excel fayli yaratildi")
+                
+        except Exception as e:
+            logger.error(f"❌ Excel yaratishda xatolik: {e}")
+    
+    def add_hourly_data(self, counts_data, vehicle_types=None):
+        """Soatlik ma'lumot qo'shish"""
+        with self.lock:
+            try:
+                current_time = datetime.now()
+                total = sum(counts_data.values())
+                
+                # Excel ga yozish
+                wb = openpyxl.load_workbook(self.excel_file)
+                ws = wb.active
+                
+                row = ws.max_row + 1
+                ws.cell(row, 1, current_time.strftime("%Y-%m-%d %H:%M:%S"))
+                ws.cell(row, 2, counts_data.get('chapga', 0))
+                ws.cell(row, 3, counts_data.get('togri', 0))
+                ws.cell(row, 4, counts_data.get('onga', 0))
+                ws.cell(row, 5, total)
+                
+                # Transport turlari
+                if vehicle_types:
+                    ws.cell(row, 6, vehicle_types.get('Avtomobil', 0))
+                    ws.cell(row, 7, vehicle_types.get('Mototsikl', 0))
+                    ws.cell(row, 8, vehicle_types.get('Avtobus', 0))
+                    ws.cell(row, 9, vehicle_types.get('Yuk Mashina', 0))
+                
+                wb.save(self.excel_file)
+                logger.info(f"✅ Excel yangilandi: Jami={total}")
+                
+            except Exception as e:
+                logger.error(f"❌ Excel yozishda xatolik: {e}")
+
 class TrafficMonitor:
     """Asosiy monitoring klassi"""
     
@@ -287,6 +356,7 @@ class TrafficMonitor:
                         self.trackers[vehicle_id] = VehicleTracker(
                             vehicle_id, (cx, cy), class_id, current_time
                         )
+                        logger.info(f"🆕 Yangi transport: ID {vehicle_id}")
                     else:
                         self.trackers[vehicle_id].update((cx, cy), current_time)
                     
@@ -314,6 +384,12 @@ class TrafficMonitor:
             
             # FPS yangilash
             self.update_fps()
+            
+            # Excel hisobot (har 5 minutda)
+            current_time = time.time()
+            if current_time - self.last_excel_save >= 300:  # 5 minut
+                self.excel_reporter.add_hourly_data(self.counts, self.vehicle_types)
+                self.last_excel_save = current_time
             
             # Frame ni saqlash
             with self.frame_lock:
@@ -385,7 +461,12 @@ class TrafficMonitor:
     def get_frame_bytes(self):
         with self.frame_lock:
             if self.current_frame is None:
-                return None
+                # Agar frame yo'q bo'lsa, qora ekran qaytar
+                blank_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                cv2.putText(blank_frame, "Kamera ulanmagan yoki frame yo'q", 
+                           (400, 360), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+                ret, buffer = cv2.imencode('.jpg', blank_frame)
+                return buffer.tobytes() if ret else None
             
             # Frame ni JPEG formatida encode qilish
             ret, buffer = cv2.imencode('.jpg', self.current_frame)
@@ -441,6 +522,10 @@ HTML_TEMPLATE = """
         .header {
             text-align: center;
             margin-bottom: 30px;
+            background: white;
+            padding: 20px;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
         }
         .stats-container {
             display: flex;
@@ -477,6 +562,7 @@ HTML_TEMPLATE = """
         }
         .video-frame {
             max-width: 100%;
+            max-height: 600px;
             border: 2px solid #ddd;
             border-radius: 5px;
         }
@@ -507,6 +593,26 @@ HTML_TEMPLATE = """
             text-align: center;
             color: #666;
             margin-top: 20px;
+            background: white;
+            padding: 15px;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        .status {
+            padding: 10px;
+            border-radius: 5px;
+            margin: 10px 0;
+            text-align: center;
+        }
+        .status-online {
+            background: #d4edda;
+            color: #155724;
+            border: 1px solid #c3e6cb;
+        }
+        .status-offline {
+            background: #f8d7da;
+            color: #721c24;
+            border: 1px solid #f5c6cb;
         }
     </style>
 </head>
@@ -515,6 +621,9 @@ HTML_TEMPLATE = """
         <div class="header">
             <h1>🚗 3 Zonali Traffic Monitoring</h1>
             <p>Real-time transport monitoring tizimi</p>
+            <div class="status status-online" id="status">
+                ✅ Sistema faol - Monitoring davom etmoqda
+            </div>
         </div>
         
         <div class="stats-container">
@@ -553,7 +662,7 @@ HTML_TEMPLATE = """
         
         <div class="last-update">
             <p>Oxirgi yangilanish: <span id="last-update">-</span></p>
-            <p>FPS: <span id="fps">0</span></p>
+            <p>FPS: <span id="fps">0</span> | Faol transportlar: <span id="active-vehicles">0</span></p>
         </div>
     </div>
 
@@ -564,13 +673,19 @@ HTML_TEMPLATE = """
             document.getElementById('onga-count').textContent = data.onga;
             document.getElementById('total-count').textContent = data.total;
             document.getElementById('fps').textContent = data.fps.toFixed(1);
+            document.getElementById('active-vehicles').textContent = data.active_trackers;
             document.getElementById('last-update').textContent = new Date().toLocaleString();
         }
         
         function refreshStats() {
             fetch('/api/stats')
                 .then(response => response.json())
-                .then(data => updateStats(data));
+                .then(data => updateStats(data))
+                .catch(error => {
+                    console.error('Xatolik:', error);
+                    document.getElementById('status').className = 'status status-offline';
+                    document.getElementById('status').textContent = '❌ Server bilan aloqa uzildi';
+                });
         }
         
         function resetCounts() {
@@ -603,6 +718,12 @@ HTML_TEMPLATE = """
         
         // Dastlabki yangilash
         refreshStats();
+        
+        // Video yuklanish xatosi
+        document.getElementById('video').onerror = function() {
+            document.getElementById('status').className = 'status status-offline';
+            document.getElementById('status').textContent = '❌ Video oqimi uzildi';
+        };
     </script>
 </body>
 </html>
@@ -633,7 +754,7 @@ def api_stats():
         'onga': monitor.counts['onga'],
         'total': sum(monitor.counts.values()),
         'fps': monitor.fps,
-        'active_trackers': len(monitor.trackers)
+        'active_trackers': len([t for t in monitor.trackers.values() if t.active])
     }
     return jsonify(stats)
 
@@ -651,7 +772,8 @@ def api_reset():
             'togri': 0,
             'onga': 0,
             'total': 0,
-            'fps': monitor.fps
+            'fps': monitor.fps,
+            'active_trackers': 0
         }
     })
 
@@ -670,49 +792,16 @@ def api_export_excel():
             'error': str(e)
         })
 
-# ExcelReporter klassi (qisqartirilgan versiya)
-class ExcelReporter:
-    def __init__(self, excel_file):
-        self.excel_file = excel_file
-        self.initialize_excel()
-    
-    def initialize_excel(self):
-        try:
-            if not os.path.exists(self.excel_file):
-                wb = Workbook()
-                ws = wb.active
-                ws.title = "Traffic_Statistics"
-                ws['A1'] = "Vaqt"
-                ws['B1'] = "Chapga"
-                ws['C1'] = "To'g'ri"
-                ws['D1'] = "O'nga"
-                ws['E1'] = "Jami"
-                wb.save(self.excel_file)
-        except Exception as e:
-            logger.error(f"Excel yaratishda xatolik: {e}")
-    
-    def add_hourly_data(self, counts_data, vehicle_types=None):
-        try:
-            wb = openpyxl.load_workbook(self.excel_file)
-            ws = wb.active
-            row = ws.max_row + 1
-            
-            ws.cell(row, 1, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-            ws.cell(row, 2, counts_data['chapga'])
-            ws.cell(row, 3, counts_data['togri'])
-            ws.cell(row, 4, counts_data['onga'])
-            ws.cell(row, 5, sum(counts_data.values()))
-            
-            wb.save(self.excel_file)
-            logger.info("✅ Excel hisobot yangilandi")
-            
-        except Exception as e:
-            logger.error(f"Excel yozishda xatolik: {e}")
-
 if __name__ == "__main__":
     # Monitoringni ishga tushirish
     if monitor.run():
         logger.info(f"🌐 Web server {CONFIG['host']}:{CONFIG['port']} da ishga tushmoqda...")
+        print(f"\n🌐 SERVER ISHGA TUSHDI!")
+        print(f"📊 Web Dashboard: http://localhost:{CONFIG['port']}")
+        print(f"📹 Video Stream: http://localhost:{CONFIG['port']}/video_feed")
+        print(f"📈 API Stats: http://localhost:{CONFIG['port']}/api/stats")
+        print("\n⏹️ To'xtatish uchun: Ctrl+C")
+        
         app.run(
             host=CONFIG['host'],
             port=CONFIG['port'],
